@@ -1,198 +1,240 @@
 /*
   ============================================================
-  ESTABILIZADOR - VERSAO 0.1
+  ESTABILIZADOR - VERSAO 0.3 (GIMBAL EXPERIMENTAL)
   ============================================================
 
   Projeto Interdisciplinar III: Suporte estabilizador para pessoas com Parkinson e
   outras dificuldades motoras.
 
-  Versao 0.1:
-  - ESP32 + ADXL345.
-  - Aquisicao de dados do acelerometro em 3 eixos.
-  - Calibracao inicial por media.
-  - Filtragem simples para reduzir ruido.
-  - Calculo de magnitude e RMS.
-  - Analise experimental de intensidade de movimento e possivel tremor.
-  - Saida organizada no Serial Monitor.
-  - Sem controle de servo motor nesta etapa.
+  Versao 0.3 - OTIMIZACAO DE VELOCIDADE DE RESPOSTA (base: v0.2):
+  - Ciclo unico de controle a 200 Hz: le o MPU6050, calcula os angulos e
+    atualiza os servos NA MESMA passada (sem esperar o timer de 20 ms).
+  - dt real medido com micros() (antes: millis(), resolucao de 1 ms).
+  - Filtro interno do MPU6050: 21 Hz -> 44 Hz (menos atraso, ainda filtra vibracao).
+  - Filtro complementar definido por constante de tempo (independe da taxa).
+  - Filtro do acelerometro mais leve e rejeicao de aceleracao linear (|a| != g).
+  - Predicao por giroscopio (avanco de fase) para compensar o atraso do servo.
+  - Zona morta suave (sem salto) e menor; slew em graus/segundo com dt real.
+  - Servos comandados em microssegundos (resolucao < 1 grau, sem degraus).
+  - Serial nao bloqueante (so imprime se houver espaco no buffer).
+  - Mantidos: calibracao, compensacao do giroscopio, inversao de eixos,
+    limites mecanicos, SERVO_CONTROL_ENABLED e a estrutura de funcoes.
 
   IMPORTANTE:
-  Este firmware NAO diagnostica Parkinson, tremor essencial ou qualquer
-  condicao medica. Ele apenas descreve sinais de aceleracao medidos pelo
-  ADXL345 usando termos como "nivel de movimento", "movimento repetitivo"
-  e "possivel tremor".
+  Este firmware NAO e um dispositivo medico. E um prototipo experimental
+  de gimbal de 2 eixos para teste mecanico/eletronico. Teste primeiro SEM
+  CARGA e com movimentos pequenos.
 
-  LIMITACAO DO SENSOR:
-  O ADXL345 e um acelerometro de 3 eixos. Ele NAO possui giroscopio.
-  Portanto, nesta versao nao tentamos obter diretamente velocidade angular,
-  orientacao angular precisa, yaw, pitch ou roll como se houvesse uma IMU
-  de 6 eixos. Podemos analisar aceleracao, variacao da aceleracao,
-  intensidade do movimento e padroes temporais.
+  Hardware:
+  - ESP32-WROOM-32
+  - MPU6050 (I2C)
+  - 2x SG90 (GPIO 25 e 26)
+  - Alimentacao dos servos em 5V externo
+  - GND da fonte dos servos conectado ao GND do ESP32
 
-  Bibliotecas utilizadas:
-  - Wire: biblioteca padrao do Arduino/ESP32 para comunicacao I2C.
-  - Adafruit_Sensor: camada comum usada pelas bibliotecas da Adafruit.
-  - Adafruit_ADXL345_U: biblioteca confiavel e simples para ler o ADXL345.
+  Bibliotecas:
+  - Wire (padrao)
+  - Adafruit_MPU6050
+  - Adafruit_Sensor
+  - ESP32Servo
+  - math.h
 */
 
 #include <Wire.h>
 #include <Adafruit_Sensor.h>
-#include <Adafruit_ADXL345_U.h>
+#include <Adafruit_MPU6050.h>
+#include <ESP32Servo.h>
 #include <math.h>
 
 // ============================================================
 // CONFIGURACOES DO SISTEMA
 // ============================================================
 
-// True para imprimir informacoes extras de depuracao.
-// False para deixar o Serial Monitor mais limpo durante os testes.
 const bool DEBUG_MODE = false;
 
-// Endereco I2C do ADXL345
-const uint8_t ADXL345_ENDERECO_I2C = 0x53;
+// ---- MPU6050 ----
+const uint8_t MPU6050_ENDERECO_I2C = 0x68;
 
-// Pinos I2C conectados ESP32 DevKit.
+// Pinos I2C (mantidos do codigo original)
 const uint8_t PINO_I2C_SDA = 14;
 const uint8_t PINO_I2C_SCL = 27;
 
-// Velocidade da comunicacao I2C.
 const uint32_t FREQUENCIA_I2C_HZ = 400000;
-
-// Velocidade da porta serial. Use o mesmo valor no Serial Monitor.
 const uint32_t SERIAL_BAUD_RATE = 115200;
 
-// Intervalo entre leituras do acelerometro.
-const uint16_t INTERVALO_LEITURA_MS = 10;
+// Ciclo de controle (leitura + angulos + servos): 5000 us = 200 Hz.
+// Pode-se testar 4000 ou 3000 us; o servo SG90 so "enxerga" 1 pulso a cada 20 ms.
+const uint32_t INTERVALO_LEITURA_US = 5000;
 
-// Intervalo de impressao no Serial Monitor.
-const uint16_t INTERVALO_IMPRESSAO_MS = 1000;
+// Se uma leitura falhar, dt maior que isso e descartado (evita salto no angulo)
+const float DT_MAX_S = 0.050;
 
-// Quantidade de leituras usadas na calibracao inicial.
-const uint16_t AMOSTRAS_CALIBRACAO = 800;
+// Intervalo de impressao no Serial
+const uint16_t INTERVALO_IMPRESSAO_MS = 500;
 
-// Pausa entre amostras de calibracao.
+// Filtro interno (DLPF) do MPU6050. Atraso aproximado (datasheet):
+//   21 Hz ~ 8,5 ms | 44 Hz ~ 4,8 ms | 94 Hz ~ 3 ms | 184 Hz ~ 2 ms
+// Com amostragem de 200 Hz, 44 Hz tambem evita aliasing de vibracao dos servos.
+const mpu6050_bandwidth_t MPU_BANDA_FILTRO = MPU6050_BAND_44_HZ;
+
+// ---- Calibracao ----
+const uint16_t AMOSTRAS_CALIBRACAO = 500;
 const uint16_t INTERVALO_CALIBRACAO_MS = 3;
 
-// Faixa de medicao do ADXL345.
-const range_t FAIXA_ADXL345 = ADXL345_RANGE_4_G;
-const char *FAIXA_ADXL345_TEXTO = "+/- 4g";
+// ---- Filtro complementar ----
+// Definido pela constante de tempo (s): abaixo dela manda o giroscopio
+// (resposta rapida), acima dela o acelerometro corrige a deriva.
+// 0,5 s equivale ao alpha 0,98 antigo a 100 Hz (0,49 s), mas agora
+// permanece igual se a taxa de amostragem mudar.
+// Menor = corrige deriva mais rapido, mas deixa a vibracao/aceleracao entrar.
+const float COMPLEMENTARY_TAU_S = 0.5;
 
-// Taxa interna de dados do ADXL345.
-const dataRate_t TAXA_DADOS_ADXL345 = ADXL345_DATARATE_100_HZ;
-const char *TAXA_DADOS_ADXL345_TEXTO = "100 Hz";
+// Rejeicao de aceleracao linear: se |a| fugir de 1 g mais que essa fracao,
+// o acelerometro nao corrige o angulo naquela amostra (so o giroscopio).
+const float ACCEL_TOLERANCIA_G = 0.15;
 
-// Constante da gravidade em m/s^2.
+// ---- Filtro passa-baixa do acelerometro ----
+// Antes 0,22 (atraso ~35 ms a 100 Hz). Como o filtro complementar so usa o
+// acelerometro abaixo de ~0,3 Hz, esse atraso nao ajuda; 0,4 a 200 Hz = ~7,5 ms.
+const float FILTRO_ALPHA = 0.4;
+
+// Constante da gravidade
 const float GRAVIDADE_MS2 = 9.80665;
 
-// Filtro passa-baixa exponencial.
-const float FILTRO_ALPHA = 0.22;
+// ============================================================
+// CONFIGURACOES DOS SERVOS
+// ============================================================
 
-// Media lenta usada como referencia para separar movimento rapido.
-const float BASELINE_ALPHA = 0.03;
+const uint8_t PINO_SERVO_X = 25;
+const uint8_t PINO_SERVO_Y = 26;
 
-// Tamanho da janela usada para RMS.
-const uint16_t TAMANHO_JANELA_RMS = 100;
+// Posicao central e limites de seguranca
+const int SERVO_CENTRO = 90;
+const int SERVO_MIN = 20;
+const int SERVO_MAX = 160;
 
-// Limiares de aceleracao dinamica para classificar a intensidade do movimento.
-const float LIMIAR_MOVIMENTO_LEVE_MS2 = 0.35;
-const float LIMIAR_MOVIMENTO_MODERADO_MS2 = 1.20;
-const float LIMIAR_MOVIMENTO_INTENSO_MS2 = 2.80;
+// Largura de pulso para 0 e 180 graus (centro 90 = 1500 us).
+// Se o seu SG90 batia no fim de curso com valores diferentes, ajuste aqui.
+const int SERVO_US_MIN = 500;
+const int SERVO_US_MAX = 2500;
 
-// Limiar para considerar uma oscilacao rapida relevante na analise de tremor.
-const float LIMIAR_POSSIVEL_TREMOR_MS2 = 0.45;
+// Frequencia do PWM do servo. SG90 e analogico: 50 Hz e o padrao seguro.
+// (Opcional/experimental: ~100 Hz reduz ~10 ms de atraso medio, mas pode
+//  aquecer ou zumbir. So teste com o servo sem carga e observe.)
+const int SERVO_PWM_HZ = 50;
 
-// Janela temporal para contar inversoes de sinal do movimento rapido.
-const uint32_t JANELA_TREMOR_MS = 2000;
+// Inversao de eixos (ajuste fino sem mexer na matematica)
+const bool SERVO_X_INVERT = false;
+const bool SERVO_Y_INVERT = true;
 
-// Numero minimo de inversoes na janela para sinalizar movimento repetitivo.
-const uint8_t MIN_INVERSOES_TREMOR = 8;
+// Modo de teste: false = servos parados em 90, true = controle ativo
+bool SERVO_CONTROL_ENABLED = true;
 
-// Limites de sanidade para descartar leituras absurdas.
-const float ACEL_MAXIMA_VALIDA_MS2 = 160.0;
+// Onde o MPU6050 esta montado:
+//   false = na BASE (parte que o usuario inclina; o servo move a plataforma):
+//           servo = -GAIN * inclinacao (malha aberta, como na v0.2).
+//           Ganho ideal = 1,0 (compensacao 1:1); acima disso sobrecompensa.
+//   true  = na PLATAFORMA (o sensor se move junto com os servos):
+//           o angulo medido e o erro real; usa integrador para zerar o erro.
+//           (modo opcional, so em simulacao; confirme o sentido com cuidado)
+const bool SENSOR_NA_PLATAFORMA = false;
+
+// Ganhos proporcionais (comece baixo!)
+float GAIN_X = 1.2;   // Roll  -> Servo X
+float GAIN_Y = 1.2;   // Pitch -> Servo Y
+
+// Ganho do integrador (1/s), usado so se SENSOR_NA_PLATAFORMA = true
+const float GAIN_INTEGRAL = 20.0;
+
+// Predicao por giroscopio (s): o alvo usa angulo + taxa * tempo.
+// Compensa o atraso do PWM + servo. 0 = desligado. Faixa util: 0,015 a 0,035.
+// Acima do atraso real o servo passa do ponto em inversoes rapidas.
+const float TEMPO_PREDICAO_S = 0.025;
+
+// Zona morta suave: erros menores que isso sao ignorados e, acima dele,
+// o excedente e usado (sem degrau na saida) (graus)
+const float DEAD_ZONE = 0.4;
+
+// Correcao maxima em graus (evita que servo va para extremos)
+const float MAX_CORRECTION = 40.0;
+
+// Velocidade maxima de aproximacao dos servos (graus por SEGUNDO).
+// Antes: 2 graus a cada 20 ms = 100 graus/s. SG90 sem carga: ~0,1 s/60 graus
+// (~500 graus/s); com carga bem menos. 400 evita saltos bruscos sem limitar.
+const float SERVO_SLEW_DPS = 400.0;
 
 // ============================================================
 // ESTRUTURAS DE DADOS
 // ============================================================
 
-struct Aceleracao3D {
-  // O ADXL345 mede aceleracao nos eixos X, Y e Z.
-  // Aceleracao nao e velocidade: aceleracao descreve mudanca de velocidade.
-  // Mesmo parado, o sensor mede a gravidade projetada em seus eixos.
-  float x;
-  float y;
-  float z;
-};
+struct Aceleracao3D { float x, y, z; };
+struct Giroscopio3D  { float x, y, z; };
 
-struct OffsetsAcelerometro {
-  // Offset e o erro medio observado quando o sensor esta parado.
-  // Subtrair offsets ajuda a aproximar as leituras reais do comportamento
-  // fisico esperado, principalmente depois de montagem mecanica.
-  float x;
-  float y;
-  float z;
-};
-
-struct AnaliseMovimento {
-  const char *estado;
-  bool movimentoSignificativo;
-  bool possivelTremor;
-  float magnitudeMs2;
-  float magnitudeG;
-  float aceleracaoDinamicaMs2;
-  float rmsMs2;
-  float nivelAtividade;
-  float frequenciaEstimadaHz;
-  uint8_t inversoesNaJanela;
+struct OffsetsSensor {
+  float accelX, accelY, accelZ;
+  float gyroX, gyroY, gyroZ;
 };
 
 // ============================================================
 // VARIAVEIS GLOBAIS
 // ============================================================
 
-Adafruit_ADXL345_Unified adxl = Adafruit_ADXL345_Unified(34501);
+Adafruit_MPU6050 mpu;
+Servo servoX;
+Servo servoY;
 
-OffsetsAcelerometro offsets = {0.0, 0.0, 0.0};
-Aceleracao3D leituraBruta = {0.0, 0.0, 0.0};
-Aceleracao3D leituraCalibrada = {0.0, 0.0, 0.0};
-Aceleracao3D leituraFiltrada = {0.0, 0.0, 0.0};
-Aceleracao3D baselineLenta = {0.0, 0.0, GRAVIDADE_MS2};
-Aceleracao3D componenteRapida = {0.0, 0.0, 0.0};
+OffsetsSensor offsets = {0, 0, 0, 0, 0, 0};
 
-AnaliseMovimento analise = {"PARADO", false, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0};
+Aceleracao3D accelBruto    = {0, 0, 0};
+Aceleracao3D accelCalibrado = {0, 0, 0};
+Aceleracao3D accelFiltrado  = {0, 0, 0};
+Giroscopio3D gyroCalibrado  = {0, 0, 0};
 
-float janelaRMS[TAMANHO_JANELA_RMS];
-uint16_t indiceJanelaRMS = 0;
-uint16_t amostrasJanelaRMS = 0;
-double somaQuadradosRMS = 0.0;
+// Angulos estimados (graus) e taxas (graus/s)
+float pitch = 0.0;
+float roll  = 0.0;
+float pitchRate = 0.0;
+float rollRate  = 0.0;
+
+// Posicoes atuais dos servos (para movimento suave), em graus
+float servoXPos = SERVO_CENTRO;
+float servoYPos = SERVO_CENTRO;
+
+// Correcao acumulada (so usada no modo SENSOR_NA_PLATAFORMA), em graus
+float corrIntX = 0.0;
+float corrIntY = 0.0;
 
 bool sensorConectado = false;
 bool filtroInicializado = false;
-bool baselineInicializada = false;
+bool angulosInicializados = false;
 
-uint32_t ultimoTempoLeituraMs = 0;
+uint32_t ultimoTempoLeituraUs = 0;   // inicio do ciclo anterior (agendamento)
+uint32_t ultimoTempoAngulosUs = 0;   // ultima amostra valida (para o dt)
 uint32_t ultimoTempoImpressaoMs = 0;
-uint32_t inicioJanelaTremorMs = 0;
-uint32_t fimUltimaJanelaTremorMs = 0;
-int8_t ultimoSinalTremor = 0;
+
+// Diagnostico de tempo de ciclo (aparece na linha do Serial)
+uint32_t diagCiclos = 0;
+uint32_t diagDtMaxUs = 0;
 
 // ============================================================
-// DECLARACOES DAS FUNCOES
+// DECLARACOES
 // ============================================================
 
 void setupSensor();
 void calibrateSensor();
-bool readAccelerometer(Aceleracao3D &leitura);
-void applyCalibration(const Aceleracao3D &entrada, Aceleracao3D &saida);
-void filterData(const Aceleracao3D &entrada, Aceleracao3D &saida);
-float calculateAccelerationMagnitude(const Aceleracao3D &leitura);
-float calculateRMS(float amostra);
-void analyzeMotion();
-void analyzeTremor();
+bool readMPU6050(Aceleracao3D &accel, Giroscopio3D &gyro);
+void applyCalibration(const Aceleracao3D &in, const Giroscopio3D &gin,
+                      Aceleracao3D &out, Giroscopio3D &gout);
+void filterAccel(const Aceleracao3D &in, Aceleracao3D &out);
+void updateAngles(float dt);
+void updateServos(float dt);
+void writeServoAngle(Servo &servo, float graus);
+float softDeadZone(float e, float zona);
+float stepServo(float atual, float alvo, float passoMax);
 void printSerialData();
 void printSystemHeader();
-bool leituraPareceValida(const Aceleracao3D &leitura);
-float converterMs2ParaG(float valorMs2);
-const char *simNao(bool valor);
+float clampFloat(float v, float lo, float hi);
+int clampInt(int v, int lo, int hi);
 
 // ============================================================
 // SETUP
@@ -200,26 +242,45 @@ const char *simNao(bool valor);
 
 void setup() {
   Serial.begin(SERIAL_BAUD_RATE);
-  delay(1200);
+  delay(500);
 
   printSystemHeader();
   setupSensor();
 
   if (!sensorConectado) {
-    Serial.println("[ERRO]");
-    Serial.println("ADXL345 nao encontrado. Verifique VCC, GND, SDA, SCL e endereco I2C.");
-    Serial.println("O firmware ficara parado para evitar leituras simuladas ou falsas.");
-    while (true) {
-      delay(1000);
-    }
+    Serial.println("[ERRO] MPU6050 nao encontrado. Servos mantidos em 90 graus.");
+    // Mesmo sem sensor, inicializa servos em posicao segura
+    servoX.setPeriodHertz(SERVO_PWM_HZ);
+    servoY.setPeriodHertz(SERVO_PWM_HZ);
+    servoX.attach(PINO_SERVO_X, SERVO_US_MIN, SERVO_US_MAX);
+    servoY.attach(PINO_SERVO_Y, SERVO_US_MIN, SERVO_US_MAX);
+    writeServoAngle(servoX, SERVO_CENTRO);
+    writeServoAngle(servoY, SERVO_CENTRO);
+    while (true) { delay(1000); }
   }
 
   calibrateSensor();
 
-  ultimoTempoLeituraMs = millis();
+  // Inicializa servos
+  servoX.setPeriodHertz(SERVO_PWM_HZ);
+  servoY.setPeriodHertz(SERVO_PWM_HZ);
+  servoX.attach(PINO_SERVO_X, SERVO_US_MIN, SERVO_US_MAX);
+  servoY.attach(PINO_SERVO_Y, SERVO_US_MIN, SERVO_US_MAX);
+  writeServoAngle(servoX, SERVO_CENTRO);
+  writeServoAngle(servoY, SERVO_CENTRO);
+
+  Serial.println("[SERVO] X em GPIO " + String(PINO_SERVO_X) +
+                 ", Y em GPIO " + String(PINO_SERVO_Y));
+  Serial.println("[SERVO] Posicao inicial: 90 graus");
+  Serial.println("[SERVO] Controle automatico: " +
+                 String(SERVO_CONTROL_ENABLED ? "ATIVADO" : "DESATIVADO"));
+  Serial.println("[SERVO] Sensor na " +
+                 String(SENSOR_NA_PLATAFORMA ? "PLATAFORMA (integrador)" : "BASE (malha aberta)"));
+  Serial.println();
+
+  ultimoTempoLeituraUs = micros();
+  ultimoTempoAngulosUs = ultimoTempoLeituraUs;
   ultimoTempoImpressaoMs = millis();
-  inicioJanelaTremorMs = millis();
-  fimUltimaJanelaTremorMs = inicioJanelaTremorMs;
 }
 
 // ============================================================
@@ -227,21 +288,36 @@ void setup() {
 // ============================================================
 
 void loop() {
-  uint32_t agoraMs = millis();
+  uint32_t agoraUs = micros();
 
-  if (agoraMs - ultimoTempoLeituraMs >= INTERVALO_LEITURA_MS) {
-    ultimoTempoLeituraMs = agoraMs;
+  // ---- Ciclo de controle: sensor -> angulos -> servos (mesma passada) ----
+  if (agoraUs - ultimoTempoLeituraUs >= INTERVALO_LEITURA_US) {
+    ultimoTempoLeituraUs = agoraUs;
 
-    if (readAccelerometer(leituraBruta)) {
-      applyCalibration(leituraBruta, leituraCalibrada);
-      filterData(leituraCalibrada, leituraFiltrada);
-      analyzeMotion();
-      analyzeTremor();
-    } else {
-      Serial.println("[AVISO] Leitura invalida do ADXL345. Verifique conexoes e alimentacao.");
+    Aceleracao3D accelRaw;
+    Giroscopio3D gyroRaw;
+
+    if (readMPU6050(accelRaw, gyroRaw)) {
+      // Instante da amostra (logo apos a leitura I2C); dt REAL desde a ultima valida
+      uint32_t tAmostraUs = micros();
+      uint32_t dtUs = tAmostraUs - ultimoTempoAngulosUs;
+      ultimoTempoAngulosUs = tAmostraUs;
+
+      float dt = dtUs / 1000000.0f;
+      if (dt > DT_MAX_S) dt = INTERVALO_LEITURA_US / 1000000.0f;  // apos falha longa
+
+      applyCalibration(accelRaw, gyroRaw, accelCalibrado, gyroCalibrado);
+      filterAccel(accelCalibrado, accelFiltrado);
+      updateAngles(dt);
+      updateServos(dt);   // usa o angulo recem-calculado: sem espera extra
+
+      diagCiclos++;
+      if (dtUs > diagDtMaxUs) diagDtMaxUs = dtUs;
     }
   }
 
+  // ---- Impressao Serial (nao bloqueante) ----
+  uint32_t agoraMs = millis();
   if (agoraMs - ultimoTempoImpressaoMs >= INTERVALO_IMPRESSAO_MS) {
     ultimoTempoImpressaoMs = agoraMs;
     printSerialData();
@@ -249,37 +325,31 @@ void loop() {
 }
 
 // ============================================================
-// INICIALIZACAO DO ADXL345
+// INICIALIZACAO DO MPU6050
 // ============================================================
 
 void setupSensor() {
-  Serial.println("[STATUS]");
-  Serial.println("ESP32: OK");
-  Serial.print("Inicializando I2C nos pinos SDA=");
-  Serial.print(PINO_I2C_SDA);
-  Serial.print(" e SCL=");
-  Serial.println(PINO_I2C_SCL);
+  Serial.println("[STATUS] Inicializando I2C...");
+  Serial.print("SDA = GPIO "); Serial.print(PINO_I2C_SDA);
+  Serial.print(" | SCL = GPIO "); Serial.println(PINO_I2C_SCL);
 
   Wire.begin(PINO_I2C_SDA, PINO_I2C_SCL);
   Wire.setClock(FREQUENCIA_I2C_HZ);
 
-  sensorConectado = adxl.begin(ADXL345_ENDERECO_I2C);
+  sensorConectado = mpu.begin(MPU6050_ENDERECO_I2C);
 
-  Serial.print("ADXL345: ");
+  Serial.print("MPU6050: ");
   Serial.println(sensorConectado ? "CONECTADO" : "NAO ENCONTRADO");
 
-  if (!sensorConectado) {
-    return;
-  }
+  if (!sensorConectado) return;
 
-  adxl.setRange(FAIXA_ADXL345);
-  adxl.setDataRate(TAXA_DADOS_ADXL345);
+  mpu.setAccelerometerRange(MPU6050_RANGE_4_G);
+  mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+  mpu.setFilterBandwidth(MPU_BANDA_FILTRO);
 
-  Serial.print("Faixa de medicao: ");
-  Serial.println(FAIXA_ADXL345_TEXTO);
-  Serial.print("Taxa de dados do sensor: ");
-  Serial.println(TAXA_DADOS_ADXL345_TEXTO);
-  Serial.println("Sistema: INICIALIZANDO");
+  Serial.println("Faixa accel: +/- 4g");
+  Serial.println("Faixa gyro:  +/- 500 deg/s");
+  Serial.println("Filtro interno: 44 Hz");
   Serial.println();
 }
 
@@ -288,450 +358,298 @@ void setupSensor() {
 // ============================================================
 
 void calibrateSensor() {
-  delay(500);
   Serial.println("==================================================");
-  Serial.println("              CALIBRACAO DO ADXL345");
+  Serial.println("              CALIBRACAO DO MPU6050");
   Serial.println("==================================================");
-  delay(300);
-  Serial.println("Calibração iniciará em 10 segundos.");
-  Serial.println("Mantenha o sensor completamente parado.");
-  Serial.println("Idealmente, deixe o eixo Z apontando para cima.");
-  Serial.println();
-  delay(10000);
+  Serial.println("Mantenha o gimbal PARADO e na posicao horizontal.");
+  Serial.println("Calibracao inicia em 3 segundos...");
+  delay(3000);
 
-  double somaX = 0.0;
-  double somaY = 0.0;
-  double somaZ = 0.0;
-  uint16_t amostrasValidas = 0;
-  uint8_t proximoProgresso = 10;
-
-  uint8_t ultimoProgresso = 255;
+  double somaAX = 0, somaAY = 0, somaAZ = 0;
+  double somaGX = 0, somaGY = 0, somaGZ = 0;
+  uint16_t validas = 0;
 
   for (uint16_t i = 0; i < AMOSTRAS_CALIBRACAO; i++) {
-    Aceleracao3D amostra;
+    sensors_event_t a, g, temp;
+    mpu.getEvent(&a, &g, &temp);
 
-    if (readAccelerometer(amostra)) {
-      somaX += amostra.x;
-      somaY += amostra.y;
-      somaZ += amostra.z;
-      amostrasValidas++;
-    }
-
-    uint8_t ultimoProgresso = 255;
-  }
-
-  for (uint16_t i = 0; i < AMOSTRAS_CALIBRACAO; i++) {
-    Aceleracao3D amostra;
-
-    if (readAccelerometer(amostra)) {
-      somaX += amostra.x;
-      somaY += amostra.y;
-      somaZ += amostra.z;
-      amostrasValidas++;
-    }
-
-    uint8_t progresso = ((uint32_t)(i + 1) * 100) / AMOSTRAS_CALIBRACAO;
-
-    // Imprime somente a cada 10%
-    if (progresso % 10 == 0 && progresso != ultimoProgresso) {
-      ultimoProgresso = progresso;
-
-      Serial.print("[");
-
-      uint8_t blocos = progresso / 5;
-
-      for (uint8_t j = 0; j < 20; j++) {
-        if (j < blocos) {
-          Serial.print("■");
-        } else {
-          Serial.print("□");
-        }
-      }
-
-      Serial.print("] ");
-      Serial.print(progresso);
-      Serial.println("%");
-    }
+    somaAX += a.acceleration.x;
+    somaAY += a.acceleration.y;
+    somaAZ += a.acceleration.z;
+    somaGX += g.gyro.x;
+    somaGY += g.gyro.y;
+    somaGZ += g.gyro.z;
+    validas++;
 
     delay(INTERVALO_CALIBRACAO_MS);
   }
 
-  if (amostrasValidas < AMOSTRAS_CALIBRACAO / 2) {
-    Serial.println();
-    Serial.println("[ERRO] Poucas amostras validas durante a calibracao.");
-    Serial.println("Confira a conexao do ADXL345 e reinicie o ESP32.");
-    while (true) {
-      delay(1000);
-    }
+  if (validas == 0) {
+    Serial.println("[ERRO] Nenhuma amostra valida na calibracao.");
+    while (true) delay(1000);
   }
 
-  float mediaX = somaX / amostrasValidas;
-  float mediaY = somaY / amostrasValidas;
-  float mediaZ = somaZ / amostrasValidas;
+  // Offsets do acelerometro: subtrair a media.
+  // Em repouso, X e Y devem ser ~0 e Z deve ser ~+9.8 m/s^2.
+  offsets.accelX = somaAX / validas;
+  offsets.accelY = somaAY / validas;
+  offsets.accelZ = (somaAZ / validas) - GRAVIDADE_MS2;
 
-  offsets.x = mediaX;
-  offsets.y = mediaY;
-  offsets.z = mediaZ - GRAVIDADE_MS2;
+  // Offsets do giroscopio: em repouso, a media deve ser ~0.
+  offsets.gyroX = somaGX / validas;
+  offsets.gyroY = somaGY / validas;
+  offsets.gyroZ = somaGZ / validas;
 
   Serial.println();
   Serial.println("Calibracao concluida.");
-  Serial.println();
-  Serial.println("Offsets encontrados:");
-  Serial.print("X: ");
-  Serial.print(offsets.x, 5);
-  Serial.println(" m/s^2");
-  Serial.print("Y: ");
-  Serial.print(offsets.y, 5);
-  Serial.println(" m/s^2");
-  Serial.print("Z: ");
-  Serial.print(offsets.z, 5);
-  Serial.println(" m/s^2");
+  Serial.print("Offset Accel X: "); Serial.print(offsets.accelX, 4); Serial.println(" m/s^2");
+  Serial.print("Offset Accel Y: "); Serial.print(offsets.accelY, 4); Serial.println(" m/s^2");
+  Serial.print("Offset Accel Z: "); Serial.print(offsets.accelZ, 4); Serial.println(" m/s^2");
+  Serial.print("Offset Gyro  X: "); Serial.print(offsets.gyroX, 4); Serial.println(" rad/s");
+  Serial.print("Offset Gyro  Y: "); Serial.print(offsets.gyroY, 4); Serial.println(" rad/s");
+  Serial.print("Offset Gyro  Z: "); Serial.print(offsets.gyroZ, 4); Serial.println(" rad/s");
   Serial.println();
 }
 
 // ============================================================
-// LEITURA DO ACELEROMETRO
+// LEITURA DO MPU6050
 // ============================================================
 
-bool readAccelerometer(Aceleracao3D &leitura) {
-  sensors_event_t evento;
-  adxl.getEvent(&evento);
+bool readMPU6050(Aceleracao3D &accel, Giroscopio3D &gyro) {
+  sensors_event_t a, g, temp;
+  mpu.getEvent(&a, &g, &temp);
 
-  /*
-    A biblioteca Adafruit retorna aceleracao em m/s^2.
-    A unidade g tambem e comum em acelerometros: 1 g equivale a aceleracao da
-    gravidade na Terra, aproximadamente 9,80665 m/s^2. O codigo imprime as
-    duas formas quando isso ajuda na interpretacao.
-  */
-  leitura.x = evento.acceleration.x;
-  leitura.y = evento.acceleration.y;
-  leitura.z = evento.acceleration.z;
+  // A biblioteca Adafruit ja retorna accel em m/s^2 e gyro em rad/s.
+  accel.x = a.acceleration.x;
+  accel.y = a.acceleration.y;
+  accel.z = a.acceleration.z;
 
-  return leituraPareceValida(leitura);
-}
+  gyro.x = g.gyro.x;
+  gyro.y = g.gyro.y;
+  gyro.z = g.gyro.z;
 
-void applyCalibration(const Aceleracao3D &entrada, Aceleracao3D &saida) {
-  saida.x = entrada.x - offsets.x;
-  saida.y = entrada.y - offsets.y;
-  saida.z = entrada.z - offsets.z;
-}
-
-// ============================================================
-// FILTRAGEM
-// ============================================================
-
-void filterData(const Aceleracao3D &entrada, Aceleracao3D &saida) {
-  if (!filtroInicializado) {
-    saida = entrada;
-    filtroInicializado = true;
-    return;
-  }
-
-  /*
-    Filtro passa-baixa exponencial:
-      saida = alpha * leitura_nova + (1 - alpha) * saida_anterior
-
-    Por que filtrar?
-    Acelerometros tem ruido eletrico, pequenas vibracoes mecanicas e variacoes
-    naturais de leitura. O filtro suaviza essas oscilacoes pequenas.
-
-    O que ele remove?
-    Principalmente ruido rapido e pequenas variacoes aleatorias.
-
-    O que ele pode prejudicar?
-    Se o filtro for forte demais, ele atrasa o sinal e pode reduzir justamente
-    as oscilacoes rapidas que queremos estudar como possivel tremor.
-
-    Como alterar a intensidade?
-    Aumente FILTRO_ALPHA para resposta mais rapida. Diminua FILTRO_ALPHA para
-    sinal mais suave.
-  */
-  saida.x = FILTRO_ALPHA * entrada.x + (1.0 - FILTRO_ALPHA) * saida.x;
-  saida.y = FILTRO_ALPHA * entrada.y + (1.0 - FILTRO_ALPHA) * saida.y;
-  saida.z = FILTRO_ALPHA * entrada.z + (1.0 - FILTRO_ALPHA) * saida.z;
-}
-
-// ============================================================
-// MAGNITUDE DA ACELERACAO
-// ============================================================
-
-float calculateAccelerationMagnitude(const Aceleracao3D &leitura) {
-  /*
-    Magnitude:
-      A = sqrt(X^2 + Y^2 + Z^2)
-
-    Ela resume os tres eixos em um unico valor de intensidade. Isso e util
-    porque um movimento pode aparecer mais em X, Y ou Z dependendo de como o
-    objeto esta segurado. A magnitude ajuda a comparar movimentos sem depender
-    apenas de um eixo.
-
-    Influencia da gravidade:
-    Mesmo parado, o acelerometro mede aproximadamente 9,8 m/s^2 por causa da
-    gravidade. Por isso, para estimar "movimento dinamico", o codigo calcula
-    abs(magnitude - gravidade). Essa aproximacao e simples e suficiente para
-    esta v0.1, mas nao separa perfeitamente inclinacao lenta de aceleracao real.
-  */
-  return sqrt(leitura.x * leitura.x + leitura.y * leitura.y + leitura.z * leitura.z);
-}
-
-// ============================================================
-// RMS DA ACELERACAO
-// ============================================================
-
-float calculateRMS(float amostra) {
-  /*
-    RMS significa Root Mean Square, ou raiz da media dos quadrados.
-
-    Como funciona:
-    1. Guardamos uma janela com as ultimas N amostras.
-    2. Elevamos cada amostra ao quadrado, para valores positivos e negativos
-       contribuirem como intensidade.
-    3. Calculamos a media desses quadrados.
-    4. Tiramos a raiz quadrada.
-
-    Por que e util?
-    O RMS indica energia/intensidade do movimento ao longo de uma janela, nao
-    apenas o valor instantaneo. Em sinais oscilatorios, como um movimento
-    repetitivo, ele ajuda a quantificar se a atividade esta fraca ou forte.
-
-    Como interpretar:
-    - RMS menor: sensor mais parado ou movimento suave.
-    - RMS maior: mais variacao e maior intensidade de movimento.
-
-    Importante:
-    RMS aqui e uma metrica fisica experimental. Nao e diagnostico medico.
-  */
-  float quadradoNovo = amostra * amostra;
-
-  if (amostrasJanelaRMS < TAMANHO_JANELA_RMS) {
-    janelaRMS[indiceJanelaRMS] = amostra;
-    somaQuadradosRMS += quadradoNovo;
-    amostrasJanelaRMS++;
-  } else {
-    float amostraAntiga = janelaRMS[indiceJanelaRMS];
-    somaQuadradosRMS -= amostraAntiga * amostraAntiga;
-    janelaRMS[indiceJanelaRMS] = amostra;
-    somaQuadradosRMS += quadradoNovo;
-  }
-
-  indiceJanelaRMS++;
-  if (indiceJanelaRMS >= TAMANHO_JANELA_RMS) {
-    indiceJanelaRMS = 0;
-  }
-
-  if (amostrasJanelaRMS == 0) {
-    return 0.0;
-  }
-
-  return sqrt(somaQuadradosRMS / amostrasJanelaRMS);
-}
-
-// ============================================================
-// ANALISE DO MOVIMENTO
-// ============================================================
-
-void analyzeMotion() {
-  analise.magnitudeMs2 = calculateAccelerationMagnitude(leituraFiltrada);
-  analise.magnitudeG = converterMs2ParaG(analise.magnitudeMs2);
-  analise.aceleracaoDinamicaMs2 = fabs(analise.magnitudeMs2 - GRAVIDADE_MS2);
-  analise.rmsMs2 = calculateRMS(analise.aceleracaoDinamicaMs2);
-
-  if (analise.aceleracaoDinamicaMs2 < LIMIAR_MOVIMENTO_LEVE_MS2) {
-    analise.estado = "PARADO";
-  } else if (analise.aceleracaoDinamicaMs2 < LIMIAR_MOVIMENTO_MODERADO_MS2) {
-    analise.estado = "MOVIMENTO LEVE";
-  } else if (analise.aceleracaoDinamicaMs2 < LIMIAR_MOVIMENTO_INTENSO_MS2) {
-    analise.estado = "MOVIMENTO MODERADO";
-  } else {
-    analise.estado = "MOVIMENTO INTENSO";
-  }
-
-  analise.movimentoSignificativo = analise.aceleracaoDinamicaMs2 >= LIMIAR_MOVIMENTO_LEVE_MS2;
-  analise.nivelAtividade = analise.aceleracaoDinamicaMs2 / LIMIAR_MOVIMENTO_LEVE_MS2;
-}
-
-// ============================================================
-// ANALISE EXPERIMENTAL DE POSSIVEL TREMOR
-// ============================================================
-
-void analyzeTremor() {
-  /*
-    Sem giroscopio e sem FFT, usamos uma ideia simples:
-    - criamos uma baseline lenta, que acompanha gravidade e inclinacoes lentas;
-    - subtraimos essa baseline da leitura filtrada;
-    - observamos a componente rapida restante;
-    - contamos inversoes de sinal no eixo dominante.
-
-    Movimentos repetitivos tendem a cruzar de positivo para negativo e de
-    negativo para positivo varias vezes. Isso pode indicar atividade de alta
-    frequencia ou movimento repetitivo, mas NAO significa diagnostico.
-  */
-
-  if (!baselineInicializada) {
-    baselineLenta = leituraFiltrada;
-    baselineInicializada = true;
-  }
-
-  baselineLenta.x = BASELINE_ALPHA * leituraFiltrada.x + (1.0 - BASELINE_ALPHA) * baselineLenta.x;
-  baselineLenta.y = BASELINE_ALPHA * leituraFiltrada.y + (1.0 - BASELINE_ALPHA) * baselineLenta.y;
-  baselineLenta.z = BASELINE_ALPHA * leituraFiltrada.z + (1.0 - BASELINE_ALPHA) * baselineLenta.z;
-
-  componenteRapida.x = leituraFiltrada.x - baselineLenta.x;
-  componenteRapida.y = leituraFiltrada.y - baselineLenta.y;
-  componenteRapida.z = leituraFiltrada.z - baselineLenta.z;
-
-  float eixoDominante = componenteRapida.x;
-  if (fabs(componenteRapida.y) > fabs(eixoDominante)) {
-    eixoDominante = componenteRapida.y;
-  }
-  if (fabs(componenteRapida.z) > fabs(eixoDominante)) {
-    eixoDominante = componenteRapida.z;
-  }
-
-  int8_t sinalAtual = 0;
-  if (eixoDominante > LIMIAR_POSSIVEL_TREMOR_MS2) {
-    sinalAtual = 1;
-  } else if (eixoDominante < -LIMIAR_POSSIVEL_TREMOR_MS2) {
-    sinalAtual = -1;
-  }
-
-  if (sinalAtual != 0 && ultimoSinalTremor != 0 && sinalAtual != ultimoSinalTremor) {
-    analise.inversoesNaJanela++;
-  }
-
-  if (sinalAtual != 0) {
-    ultimoSinalTremor = sinalAtual;
-  }
-
-  uint32_t agoraMs = millis();
-  uint32_t duracaoJanelaMs = agoraMs - inicioJanelaTremorMs;
-
-  if (duracaoJanelaMs >= JANELA_TREMOR_MS) {
-    float duracaoSegundos = duracaoJanelaMs / 1000.0;
-
-    if (duracaoSegundos > 0.0) {
-      analise.frequenciaEstimadaHz = analise.inversoesNaJanela / (2.0 * duracaoSegundos);
-    } else {
-      analise.frequenciaEstimadaHz = 0.0;
-    }
-
-    analise.possivelTremor =
-      analise.inversoesNaJanela >= MIN_INVERSOES_TREMOR &&
-      analise.rmsMs2 >= LIMIAR_POSSIVEL_TREMOR_MS2;
-
-    fimUltimaJanelaTremorMs = agoraMs;
-    inicioJanelaTremorMs = agoraMs;
-    analise.inversoesNaJanela = 0;
-    ultimoSinalTremor = 0;
-  }
-}
-
-// ============================================================
-// SAIDA SERIAL
-// ============================================================
-
-void printSerialData() {
-  Serial.print("X: ");
-  Serial.print(leituraFiltrada.x, 3);
-
-  Serial.print(" | Y: ");
-  Serial.print(leituraFiltrada.y, 3);
-
-  Serial.print(" | Z: ");
-  Serial.print(leituraFiltrada.z, 3);
-
-  Serial.print(" | Mag: ");
-  Serial.print(analise.magnitudeMs2, 3);
-
-  Serial.print(" | Din: ");
-  Serial.print(analise.aceleracaoDinamicaMs2, 3);
-
-  Serial.print(" | RMS: ");
-  Serial.print(analise.rmsMs2, 3);
-
-  Serial.print(" | Estado: ");
-  Serial.print(analise.estado);
-
-  Serial.print(" | Tremor: ");
-  Serial.print(simNao(analise.possivelTremor));
-
-  Serial.print(" | Freq: ");
-  Serial.print(analise.frequenciaEstimadaHz, 2);
-
-  Serial.println(" Hz");
-
-
-  if (DEBUG_MODE) {
-    Serial.println("----------------------------------------");
-    Serial.println("DEBUG");
-    Serial.println("----------------------------------------");
-    Serial.print("Leitura bruta X/Y/Z: ");
-    Serial.print(leituraBruta.x, 3);
-    Serial.print(" / ");
-    Serial.print(leituraBruta.y, 3);
-    Serial.print(" / ");
-    Serial.print(leituraBruta.z, 3);
-    Serial.println(" m/s^2");
-    Serial.print("Componente rapida X/Y/Z: ");
-    Serial.print(componenteRapida.x, 3);
-    Serial.print(" / ");
-    Serial.print(componenteRapida.y, 3);
-    Serial.print(" / ");
-    Serial.print(componenteRapida.z, 3);
-    Serial.println(" m/s^2");
-    Serial.print("Inversoes na janela atual: ");
-    Serial.println(analise.inversoesNaJanela);
-    Serial.print("Ultima janela encerrada em: ");
-    Serial.print(fimUltimaJanelaTremorMs);
-    Serial.println(" ms");
-    Serial.println();
-  }
-}
-
-void printSystemHeader() {
-Serial.println();
-Serial.println("======================================");
-Serial.println("     PROJETO INTERDISCIPLINAR III");
-Serial.println("      ESTABILIZADOR INTELIGENTE");
-Serial.println("             VERSAO 0.1");
-Serial.println("======================================");
-Serial.println("Equipe:");
-Serial.println("- Isadora Ferreira Ferreira");
-Serial.println("- Leticia Pietra Bertola");
-Serial.println("- Lucas de Souza Zutin");
-Serial.println("- Maria Eduarda Pereira de Jesus");
-Serial.println("- Maria Eduarda Ravanhani");
-Serial.println("- Mariana Heloisa Araujo Toto");
-Serial.println("======================================");
-Serial.println();
-
-  delay(8000);
-}
-
-// ============================================================
-// FUNCOES AUXILIARES
-// ============================================================
-
-bool leituraPareceValida(const Aceleracao3D &leitura) {
-  if (isnan(leitura.x) || isnan(leitura.y) || isnan(leitura.z)) {
-    return false;
-  }
-
-  if (fabs(leitura.x) > ACEL_MAXIMA_VALIDA_MS2 ||
-      fabs(leitura.y) > ACEL_MAXIMA_VALIDA_MS2 ||
-      fabs(leitura.z) > ACEL_MAXIMA_VALIDA_MS2) {
-    return false;
-  }
+  // Sanidade
+  if (isnan(accel.x) || isnan(accel.y) || isnan(accel.z)) return false;
+  if (isnan(gyro.x)  || isnan(gyro.y)  || isnan(gyro.z))  return false;
 
   return true;
 }
 
-float converterMs2ParaG(float valorMs2) {
-  return valorMs2 / GRAVIDADE_MS2;
+void applyCalibration(const Aceleracao3D &in, const Giroscopio3D &gin,
+                      Aceleracao3D &out, Giroscopio3D &gout) {
+  out.x = in.x - offsets.accelX;
+  out.y = in.y - offsets.accelY;
+  out.z = in.z - offsets.accelZ;
+
+  gout.x = gin.x - offsets.gyroX;
+  gout.y = gin.y - offsets.gyroY;
+  gout.z = gin.z - offsets.gyroZ;
 }
 
-const char *simNao(bool valor) {
-  return valor ? "SIM" : "NAO";
+// ============================================================
+// FILTRAGEM DO ACELEROMETRO
+// ============================================================
+
+void filterAccel(const Aceleracao3D &in, Aceleracao3D &out) {
+  if (!filtroInicializado) {
+    out = in;
+    filtroInicializado = true;
+    return;
+  }
+  out.x = FILTRO_ALPHA * in.x + (1.0 - FILTRO_ALPHA) * out.x;
+  out.y = FILTRO_ALPHA * in.y + (1.0 - FILTRO_ALPHA) * out.y;
+  out.z = FILTRO_ALPHA * in.z + (1.0 - FILTRO_ALPHA) * out.z;
 }
 
+// ============================================================
+// ESTIMATIVA DE ANGULOS (FILTRO COMPLEMENTAR)
+// ============================================================
 
+void updateAngles(float dt) {
+  // ---- Angulos do acelerometro (referencia lenta) ----
+  // Pitch: inclinacao em torno do eixo Y (frente/tras).
+  //   Quando inclina para frente, a gravidade vai para -X.
+  //   atan2(-ax, sqrt(ay^2 + az^2)) da o angulo correto.
+  float accelPitch = atan2(-accelFiltrado.x,
+                            sqrt(accelFiltrado.y * accelFiltrado.y +
+                                 accelFiltrado.z * accelFiltrado.z)) * 180.0 / PI;
+
+  // Roll: inclinacao em torno do eixo X (lado a lado).
+  //   atan2(ay, az) da o angulo da gravidade projetada em Y/Z.
+  float accelRoll = atan2(accelFiltrado.y, accelFiltrado.z) * 180.0 / PI;
+
+  // ---- Taxas do giroscopio ----
+  // gyro em rad/s -> converte para graus/s (guardadas para a predicao)
+  pitchRate = gyroCalibrado.y * 180.0 / PI;
+  rollRate  = gyroCalibrado.x * 180.0 / PI;
+
+  // Primeira amostra: parte do angulo do acelerometro (sem transiente)
+  if (!angulosInicializados) {
+    pitch = accelPitch;
+    roll  = accelRoll;
+    angulosInicializados = true;
+    return;
+  }
+
+  // alpha vem da constante de tempo e do dt REAL
+  float alpha = COMPLEMENTARY_TAU_S / (COMPLEMENTARY_TAU_S + dt);
+
+  // Rejeicao de aceleracao linear: sob aceleracao o acelerometro nao
+  // representa a gravidade; nesse caso so o giroscopio atualiza o angulo.
+  float magnitude = sqrt(accelFiltrado.x * accelFiltrado.x +
+                         accelFiltrado.y * accelFiltrado.y +
+                         accelFiltrado.z * accelFiltrado.z);
+  if (fabs(magnitude - GRAVIDADE_MS2) > ACCEL_TOLERANCIA_G * GRAVIDADE_MS2) {
+    alpha = 1.0;
+  }
+
+  // Filtro complementar: combina previsao do giroscopio com correcao do accel
+  pitch = alpha * (pitch + pitchRate * dt) + (1.0 - alpha) * accelPitch;
+  roll  = alpha * (roll  + rollRate  * dt) + (1.0 - alpha) * accelRoll;
+}
+
+// ============================================================
+// CONTROLE DOS SERVOS
+// ============================================================
+
+// Zona morta suave: dentro da zona = 0; fora, subtrai a zona (continua em 0)
+float softDeadZone(float e, float zona) {
+  if (e >  zona) return e - zona;
+  if (e < -zona) return e + zona;
+  return 0.0;
+}
+
+// Aproxima "atual" de "alvo" andando no maximo "passoMax" graus
+float stepServo(float atual, float alvo, float passoMax) {
+  if (atual < alvo) return min(atual + passoMax, alvo);
+  return max(atual - passoMax, alvo);
+}
+
+// Escreve o angulo em microssegundos (resolucao ~0,1 grau)
+void writeServoAngle(Servo &servo, float graus) {
+  graus = clampFloat(graus, 0.0, 180.0);
+  int us = SERVO_US_MIN + (int)round(graus * (SERVO_US_MAX - SERVO_US_MIN) / 180.0);
+  servo.writeMicroseconds(us);
+}
+
+void updateServos(float dt) {
+  if (!SERVO_CONTROL_ENABLED) {
+    // Modo teste: servos parados em 90
+    writeServoAngle(servoX, SERVO_CENTRO);
+    writeServoAngle(servoY, SERVO_CENTRO);
+    servoXPos = SERVO_CENTRO;
+    servoYPos = SERVO_CENTRO;
+    return;
+  }
+
+  // ---- Calculo do erro (com predicao pelo giroscopio) ----
+  // Angulo desejado = 0 (gimbal nivelado). A predicao antecipa o angulo
+  // daqui a TEMPO_PREDICAO_S, compensando o atraso de PWM + servo.
+  float erroRoll  = roll  + rollRate  * TEMPO_PREDICAO_S;   // Roll  -> Servo X
+  float erroPitch = pitch + pitchRate * TEMPO_PREDICAO_S;   // Pitch -> Servo Y
+
+  // ---- Zona morta (suave, sem degrau) ----
+  erroRoll  = softDeadZone(erroRoll,  DEAD_ZONE);
+  erroPitch = softDeadZone(erroPitch, DEAD_ZONE);
+
+  float corrX, corrY;
+  if (SENSOR_NA_PLATAFORMA) {
+    // ---- Malha fechada: integrador (zera o erro medido na plataforma) ----
+    corrIntX += erroRoll  * GAIN_INTEGRAL * dt;
+    corrIntY += erroPitch * GAIN_INTEGRAL * dt;
+    corrIntX = clampFloat(corrIntX, -MAX_CORRECTION, MAX_CORRECTION);  // anti-windup
+    corrIntY = clampFloat(corrIntY, -MAX_CORRECTION, MAX_CORRECTION);
+    corrX = corrIntX;
+    corrY = corrIntY;
+  } else {
+    // ---- Malha aberta: correcao proporcional ----
+    corrX = erroRoll  * GAIN_X;
+    corrY = erroPitch * GAIN_Y;
+  }
+
+  // ---- Inversao de eixo ----
+  if (SERVO_X_INVERT) corrX = -corrX;
+  if (SERVO_Y_INVERT) corrY = -corrY;
+
+  // ---- Limite de correcao ----
+  corrX = clampFloat(corrX, -MAX_CORRECTION, MAX_CORRECTION);
+  corrY = clampFloat(corrY, -MAX_CORRECTION, MAX_CORRECTION);
+
+  // ---- Posicao alvo ----
+  float alvoX = SERVO_CENTRO + corrX;
+  float alvoY = SERVO_CENTRO + corrY;
+
+  // ---- Movimento suave (slew rate em graus/s, com dt real) ----
+  float passoMax = SERVO_SLEW_DPS * dt;
+  servoXPos = stepServo(servoXPos, alvoX, passoMax);
+  servoYPos = stepServo(servoYPos, alvoY, passoMax);
+
+  // ---- Limites de seguranca ----
+  float posX = clampFloat(servoXPos, SERVO_MIN, SERVO_MAX);
+  float posY = clampFloat(servoYPos, SERVO_MIN, SERVO_MAX);
+
+  writeServoAngle(servoX, posX);
+  writeServoAngle(servoY, posY);
+}
+
+// ============================================================
+// SERIAL
+// ============================================================
+
+// Monta a linha em um buffer e so envia se couber no buffer de TX:
+// assim o Serial nunca bloqueia o ciclo de controle.
+void printSerialData() {
+  char linha[240];
+  int n = snprintf(linha, sizeof(linha),
+                   "Pitch: %.2f graus | Roll: %.2f graus | ServoX: %.1f | ServoY: %.1f"
+                   " | ciclos: %lu | dtMax: %lu us\n",
+                   pitch, roll, servoXPos, servoYPos,
+                   (unsigned long)(diagCiclos * 1000UL / INTERVALO_IMPRESSAO_MS),
+                   (unsigned long)diagDtMaxUs);
+  diagCiclos = 0;
+  diagDtMaxUs = 0;
+
+  if (DEBUG_MODE) {
+    n += snprintf(linha + n, sizeof(linha) - n,
+                  "Accel X/Y/Z: %.3f / %.3f / %.3f m/s^2 | Gyro X/Y/Z: %.3f / %.3f / %.3f rad/s\n",
+                  accelFiltrado.x, accelFiltrado.y, accelFiltrado.z,
+                  gyroCalibrado.x, gyroCalibrado.y, gyroCalibrado.z);
+  }
+
+  if (n > 0 && n < (int)sizeof(linha) && Serial.availableForWrite() >= n) {
+    Serial.write((const uint8_t *)linha, n);
+  }
+}
+
+void printSystemHeader() {
+  Serial.println();
+  Serial.println("======================================");
+  Serial.println("     PROJETO INTERDISCIPLINAR III");
+  Serial.println("      ESTABILIZADOR - GIMBAL v0.3");
+  Serial.println("======================================");
+  Serial.println("Equipe:");
+  Serial.println("- Isadora Ferreira Ferreira");
+  Serial.println("- Leticia Pietra Bertola");
+  Serial.println("- Lucas de Souza Zutin");
+  Serial.println("- Maria Eduarda Pereira de Jesus");
+  Serial.println("- Maria Eduarda Ravanhani");
+  Serial.println("- Mariana Heloisa Araujo Toto");
+  Serial.println("======================================");
+  Serial.println();
+}
+
+// ============================================================
+// AUXILIARES
+// ============================================================
+
+float clampFloat(float v, float lo, float hi) {
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
+
+int clampInt(int v, int lo, int hi) {
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
